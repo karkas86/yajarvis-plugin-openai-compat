@@ -145,15 +145,41 @@ fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
     };
     arr.iter()
         .filter_map(|t| {
-            if let Some(f) = t.get("function").filter(|v| v.is_object()) {
-                return Some(json!({ "type": "function", "function": f }));
+            let func = if let Some(f) = t.get("function").filter(|v| v.is_object()) {
+                f.clone()
+            } else {
+                let name = t.get("name").and_then(Value::as_str)?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let description = t.get("description").and_then(Value::as_str).unwrap_or("");
+                let parameters = t
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                json!({
+                    "name": name,
+                    "description": description,
+                    "parameters": parameters
+                })
+            };
+
+            let name = func.get("name").and_then(Value::as_str)?.trim();
+            if name.is_empty() {
+                return None;
             }
-            let name = t.get("name").and_then(Value::as_str)?;
-            let description = t.get("description").and_then(Value::as_str).unwrap_or("");
-            let parameters = t
+            let description = func
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut parameters = func
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            if !parameters.is_object() {
+                parameters = json!({ "type": "object", "properties": {} });
+            }
+
             Some(json!({
                 "type": "function",
                 "function": {
@@ -175,9 +201,16 @@ fn normalize_messages(raw: Option<&Value>, system_prompt: &str) -> Vec<Value> {
         return out;
     };
     for m in arr {
-        if m.is_object() {
-            out.push(m.clone());
+        let Some(obj) = m.as_object() else { continue };
+        let mut msg = obj.clone();
+        if msg.get("role").and_then(Value::as_str) == Some("tool") {
+            if let Some(c) = msg.get("content") {
+                if !c.is_string() {
+                    msg.insert("content".to_string(), Value::String(c.to_string()));
+                }
+            }
         }
+        out.push(Value::Object(msg));
     }
     out
 }
@@ -213,16 +246,37 @@ fn extract_response(body: &Value) -> Result<Value, String> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|tc| {
-                    let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                .enumerate()
+                .filter_map(|(i, tc)| {
                     let func = tc.get("function")?;
-                    let name = func.get("name").and_then(Value::as_str)?;
+                    let name = func.get("name").and_then(Value::as_str)?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{i}"));
+
                     let arguments = match func.get("arguments") {
-                        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-                            .unwrap_or_else(|_| Value::String(s.clone())),
-                        Some(v) => v.clone(),
-                        None => json!({}),
+                        Some(Value::String(s)) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                json!({})
+                            } else {
+                                serde_json::from_str::<Value>(trimmed)
+                                    .ok()
+                                    .filter(|v| v.is_object())
+                                    .unwrap_or_else(|| json!({ "query": trimmed }))
+                            }
+                        }
+                        Some(v) if v.is_object() => v.clone(),
+                        _ => json!({}),
                     };
+
                     Some(json!({
                         "id": id,
                         "name": name,
