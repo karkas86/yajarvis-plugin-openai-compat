@@ -95,7 +95,7 @@ impl OpenAiCompatPlugin {
     fn new(settings: &Map<String, Value>) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(28))
-            .user_agent("yajarvis-openai-compat/1.1.0")
+            .user_agent("yajarvis-openai-compat/1.1.2")
             .build()
             .map_err(|e| format!("HTTP client init failed: {e}"))?;
         let data_dir = PathBuf::from("data");
@@ -145,41 +145,15 @@ fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
     };
     arr.iter()
         .filter_map(|t| {
-            let func = if let Some(f) = t.get("function").filter(|v| v.is_object()) {
-                f.clone()
-            } else {
-                let name = t.get("name").and_then(Value::as_str)?.trim();
-                if name.is_empty() {
-                    return None;
-                }
-                let description = t.get("description").and_then(Value::as_str).unwrap_or("");
-                let parameters = t
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                json!({
-                    "name": name,
-                    "description": description,
-                    "parameters": parameters
-                })
-            };
-
-            let name = func.get("name").and_then(Value::as_str)?.trim();
-            if name.is_empty() {
-                return None;
+            if let Some(f) = t.get("function").filter(|v| v.is_object()) {
+                return Some(json!({ "type": "function", "function": f }));
             }
-            let description = func
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let mut parameters = func
+            let name = t.get("name").and_then(Value::as_str)?;
+            let description = t.get("description").and_then(Value::as_str).unwrap_or("");
+            let parameters = t
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            if !parameters.is_object() {
-                parameters = json!({ "type": "object", "properties": {} });
-            }
-
             Some(json!({
                 "type": "function",
                 "function": {
@@ -201,16 +175,9 @@ fn normalize_messages(raw: Option<&Value>, system_prompt: &str) -> Vec<Value> {
         return out;
     };
     for m in arr {
-        let Some(obj) = m.as_object() else { continue };
-        let mut msg = obj.clone();
-        if msg.get("role").and_then(Value::as_str) == Some("tool") {
-            if let Some(c) = msg.get("content") {
-                if !c.is_string() {
-                    msg.insert("content".to_string(), Value::String(c.to_string()));
-                }
-            }
+        if m.is_object() {
+            out.push(m.clone());
         }
-        out.push(Value::Object(msg));
     }
     out
 }
@@ -256,45 +223,30 @@ fn extract_response(body: &Value) -> Result<Value, String> {
                     let id = tc
                         .get("id")
                         .and_then(Value::as_str)
-                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("call_{i}"));
-
+                    // Ядро YaJarvis ждёт СТРОКУ с JSON-объектом, а не объект.
                     let arguments = match func.get("arguments") {
-                        Some(Value::String(s)) => {
-                            let trimmed = s.trim();
-                            if trimmed.is_empty() {
-                                json!({})
-                            } else {
-                                serde_json::from_str::<Value>(trimmed)
-                                    .ok()
-                                    .filter(|v| v.is_object())
-                                    .unwrap_or_else(|| json!({ "query": trimmed }))
-                            }
-                        }
-                        Some(v) if v.is_object() => v.clone(),
-                        _ => json!({}),
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                        Some(v @ Value::Object(_)) => v.to_string(),
+                        _ => "{}".to_string(),
                     };
-
-                    Some(json!({
-                        "id": id,
-                        "name": name,
-                        "arguments": arguments
-                    }))
+                    Some(json!({ "id": id, "name": name, "arguments": arguments }))
                 })
                 .collect()
         })
         .unwrap_or_default();
 
-    if tool_calls.is_empty() {
-        Ok(json!({ "text": text }))
-    } else {
-        Ok(json!({
-            "text": text,
-            "tool_calls": tool_calls
-        }))
+    let mut out = json!({ "text": text });
+    if !tool_calls.is_empty() {
+        out["tool_calls"] = Value::Array(tool_calls);
+        // DeepSeek в режиме рассуждений требует вернуть это поле на следующем шаге.
+        if let Some(r) = msg.get("reasoning_content").and_then(Value::as_str) {
+            out["reasoning_content"] = json!(r);
+        }
     }
+    Ok(out)
 }
 
 async fn fetch_models(
@@ -303,7 +255,7 @@ async fn fetch_models(
     data_dir: &PathBuf,
 ) -> Result<Vec<String>, String> {
     if cfg.base_url.is_empty() {
-        return Err("?? ????? Base URL ? ?????????? ???????.".into());
+        return Err("Не задан Base URL в настройках плагина.".into());
     }
     let mut req = client
         .get(cfg.models_url())
@@ -314,18 +266,18 @@ async fn fetch_models(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("?????? ????: {e}"))?;
+        .map_err(|e| format!("Ошибка сети: {e}"))?;
     let status = resp.status();
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("?????? ?????? ??????: {e}"))?;
+        .map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
     if !status.is_success() {
         let snippet: String = text.chars().take(240).collect();
         return Err(format!("HTTP {status}: {snippet}"));
     }
     let body: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("???????????? JSON ?? /models: {e}"))?;
+        .map_err(|e| format!("Некорректный JSON от /models: {e}"))?;
     let mut models: Vec<String> = body
         .get("data")
         .and_then(Value::as_array)
@@ -350,7 +302,7 @@ async fn handle_chat(
     params: &Value,
 ) -> Result<Value, String> {
     if cfg.base_url.is_empty() {
-        return Err("?? ????? Base URL ? ?????????? ??????? openai-compat.".into());
+        return Err("Не задан Base URL в настройках плагина openai-compat.".into());
     }
     let model = params
         .get("model")
@@ -364,7 +316,7 @@ async fn handle_chat(
         .unwrap_or(cfg.model.as_str());
     if model.is_empty() {
         return Err(
-            "?? ?????? ??????. ??????? ?? ? ?????????? ??? ??????? ????????? ? ??????? ???????."
+            "Не выбрана модель. Укажите её в настройках или в профиле ассистента."
                 .into(),
         );
     }
@@ -377,6 +329,10 @@ async fn handle_chat(
         "max_tokens": cfg.max_tokens,
         "stream": false
     });
+
+    if cfg.base_url.contains("api.deepseek.com") {
+        payload["thinking"] = json!({ "type": "disabled" });
+    }
 
     let tools = normalize_tools(params.get("tools"));
     if !tools.is_empty() {
@@ -395,18 +351,18 @@ async fn handle_chat(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("?????? ??????? ? LLM: {e}"))?;
+        .map_err(|e| format!("Ошибка запроса к LLM: {e}"))?;
     let status = resp.status();
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("?????? ?????? ?????? LLM: {e}"))?;
+        .map_err(|e| format!("Ошибка чтения ответа LLM: {e}"))?;
     if !status.is_success() {
         let snippet: String = text.chars().take(300).collect();
-        return Err(format!("HTTP {status} ?? LLM: {snippet}"));
+        return Err(format!("HTTP {status} от LLM: {snippet}"));
     }
     let body: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("???????????? JSON ?? LLM: {e}"))?;
+        .map_err(|e| format!("Некорректный JSON от LLM: {e}"))?;
     extract_response(&body)
 }
 
@@ -441,14 +397,14 @@ impl Plugin for OpenAiCompatPlugin {
                                     cfg.model.as_str()
                                 };
                                 let preview = if models.is_empty() {
-                                    "?????? ??????? ????".to_string()
+                                    "список моделей пуст".to_string()
                                 } else {
                                     let sample: Vec<&str> =
                                         models.iter().take(5).map(String::as_str).collect();
-                                    format!("{} ??. ({})", models.len(), sample.join(", "))
+                                    format!("{} шт. ({})", models.len(), sample.join(", "))
                                 };
                                 Ok(json!({
-                                    "message": format!("??????????? ???????! ???????? ??????: {}. ????????: {preview}", if active.is_empty() { "?? ???????" } else { active })
+                                    "message": format!("Подключение успешно! Активная модель: {}. Доступно: {preview}", if active.is_empty() { "не выбрана" } else { active })
                                 }))
                             }
                             Err(e) => Err(e),
@@ -460,18 +416,18 @@ impl Plugin for OpenAiCompatPlugin {
                                 }
                                 save_selected_model(&data_dir, value);
                                 return Ok(json!({
-                                    "message": format!("?????? ????????? ? ?????????: {value}")
+                                    "message": format!("Модель сохранена и выбрана: {value}")
                                 }));
                             }
                             match fetch_models(&client, &cfg, &data_dir).await {
                                 Ok(models) if models.is_empty() => {
-                                    Ok(json!({ "message": "?????? ?? ?????? ?? ????? ??????." }))
+                                    Ok(json!({ "message": "Сервер не вернул ни одной модели." }))
                                 }
                                 Ok(models) => Ok(json!({
                                     "prompt": {
                                         "step": "pick_model",
                                         "type": "select",
-                                        "label": format!("???????? ?????? (?????????: {} ??.)", models.len()),
+                                        "label": format!("Выберите модель (доступно: {} шт.)", models.len()),
                                         "options": models
                                     }
                                 })),
@@ -481,23 +437,23 @@ impl Plugin for OpenAiCompatPlugin {
                         "list-models" => match fetch_models(&client, &cfg, &data_dir).await {
                             Ok(models) => {
                                 if models.is_empty() {
-                                    Ok(json!({ "message": "?????? ?? ?????? ?????? ???????." }))
+                                    Ok(json!({ "message": "Сервер не вернул список моделей." }))
                                 } else {
                                     let shown: Vec<&str> =
                                         models.iter().take(25).map(String::as_str).collect();
                                     let suffix = if models.len() > 25 {
-                                        format!(" ? ? ??? {}", models.len() - 25)
+                                        format!(" … и ещё {}", models.len() - 25)
                                     } else {
                                         String::new()
                                     };
                                     Ok(json!({
-                                        "message": format!("?????????? ?????? ({}): {}{}", models.len(), shown.join(", "), suffix)
+                                        "message": format!("Доступные модели ({}): {}{}", models.len(), shown.join(", "), suffix)
                                     }))
                                 }
                             }
                             Err(e) => Err(e),
                         },
-                        _ => Err(format!("??????????? ????????: {action}")),
+                        _ => Err(format!("Неизвестное действие: {action}")),
                     }
                 }
                 _ => Ok(Value::Null),
@@ -509,4 +465,20 @@ impl Plugin for OpenAiCompatPlugin {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
     process::serve(|init| Ok(Box::new(OpenAiCompatPlugin::new(&init.settings)?))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_arguments_are_a_json_object_string() {
+        for raw in [json!("{\"query\":\"Noize MC\"}"), json!({"query":"Noize MC"}), json!(""), Value::Null] {
+            let body = json!({"choices":[{"message":{"content":null,"tool_calls":[
+                {"id":"a","type":"function","function":{"name":"play_music","arguments":raw}}]}}]});
+            let out = extract_response(&body).unwrap();
+            let args = out["tool_calls"][0]["arguments"].as_str().expect("must be a string");
+            assert!(serde_json::from_str::<Value>(args).unwrap().is_object());
+        }
+    }
 }

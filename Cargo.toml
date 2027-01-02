@@ -1,6 +1,6 @@
 [package]
 name = "yajarvis-plugin-openai-compat"
-version = "1.1.0"
+version = "1.1.2"
 edition = "2024"
 license = "MIT"
 description = "Universal OpenAI-compatible LLM provider plugin for YaJarvis (9router, OpenRouter, Ollama, DeepSeek, llama.cpp, vLLM, LM Studio)"
